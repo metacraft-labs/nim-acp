@@ -1,18 +1,12 @@
 name: CI (reprobuild)
 
-# Additive side-by-side CI run that re-plays the project's
-# deterministic dev env through reprobuild instead of `nix develop` or
-# `env.ps1`. Runs alongside the existing `ci.yml` (`nix`) and any
-# `windows-build.yml` (`windows-diy`) entries so regressions in either
-# of the older paths still gate merges — see
-# `codetracer-specs/Repo-Requirements.md` §2.9 and
-# `metacraft-dev-guidelines/policies/ci-shared-dev-env.md` §4 for the
-# rollout shape.
+# Builds and tests the project through reprobuild on every supported
+# host: `repro build` and `repro test`, which are what `just build` and
+# `just test` run. `ci.yml` keeps the jobs that are not the test suite (lint,
+# `nix build`); a `just test` job there would repeat this workflow.
 #
-# The `setup-dev-env` composite action accepts `env-flavor: reprobuild`
-# (target state per the policy). When the action's reprobuild branch
-# lands, this workflow exercises it end-to-end on every supported
-# host without any other repo-side change.
+# The dev env comes from the `setup-dev-env` composite action with
+# `env-flavor: reprobuild`.
 
 on:
   push:
@@ -197,8 +191,7 @@ jobs:
       # clone failed with "could not read Username" on a 61-minute-old token).
       # The `app-id`/`app-private-key` broker rotates only the Nix credential;
       # setup-dev-env's Git CLI credential stays `gh-token` and cannot be
-      # rotated while it runs (metacraft-pm issue
-      # 2026-11-12-shared-actions-git-cli-credential-expires-an-hour-after-gh-token-and-the-broker-cannot-rotate-it).
+      # rotated while it runs.
       # The first token (ci_token) stays for the steps before this one.
       - name: Mint a fresh installation token for setup-dev-env
         id: ci_token_setup
@@ -328,10 +321,9 @@ jobs:
           owner: metacraft-labs
 
       - name: repro build
-        # Builds the conventional `build` collection declared in
-        # `repro.nim`. Verifies the primary shipping artefact (the
-        # recorder binary or extension) materialises through the
-        # reprobuild engine identically to `just build`.
+        # A bare `repro build`: the native test binaries and the JS
+        # modules declared in `repro.nim`. `just build` is this same
+        # command, so no separate `just build` step runs here.
         run: dev-exec repro build ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || '' }}
 
       - name: Refresh authentication before repro test
@@ -342,31 +334,9 @@ jobs:
           owner: metacraft-labs
 
       - name: repro test
-        # Materialises the `test` collection.
+        # Materialises the `test` collection (native and JS legs). `just
+        # test` is this same command.
         run: dev-exec repro test ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || '' }}
-
-      - name: Refresh authentication before just build (cross-check)
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
-      - name: just build (cross-check)
-        # Re-runs the legacy `just build` path inside the same env so
-        # we catch silent divergences between `repro build` outputs
-        # and what the dev shell + Justfile produce today.
-        run: dev-exec just build
-
-      - name: Refresh authentication before just test (cross-check)
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
-      - name: just test (cross-check)
-        run: dev-exec just test
 
       - name: Observe native Darwin cleanup after original failure
         if: ${{ failure() && runner.os == 'macOS' }}
