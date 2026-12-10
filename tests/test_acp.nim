@@ -191,3 +191,91 @@ suite "session/new provider metadata":
     check calls == 1
     check observed["method"].getStr == "session/new"
     check not observed["params"].hasKey("_meta")
+
+
+# A client over a scripted agent: every request frame is recorded in `sent`,
+# and `answer` gives the reply body (`result` or `error`) for its method.
+proc scriptedClient(sent: ref seq[JsonNode];
+    answer: proc(rpcMethod: string): JsonNode): AcpClient =
+  newAcpClient(proc(request: string): string =
+    let frame = parseJson(request)
+    sent[].add frame
+    let reply = answer(frame["method"].getStr)
+    reply["jsonrpc"] = %"2.0"
+    reply["id"] = frame["id"]
+    $reply)
+
+suite "nim-acp JSON-RPC framing":
+  test "every request carries JSON-RPC 2.0 and an id of its own":
+    let sent = new seq[JsonNode]
+    var client = scriptedClient(sent, proc(rpcMethod: string): JsonNode =
+      case rpcMethod
+      of "initialize": %*{"result": {"protocolVersion": 1,
+          "agentCapabilities": {}}}
+      of "session/new": %*{"result": {"sessionId": "s-1"}}
+      else: %*{"result": {"stopReason": "end_turn"}})
+    discard client.initialize(InitializeRequest(protocolVersion: 1))
+    let session = client.startSession(NewSessionRequest(cwd: "/w"))
+    discard client.sendPrompt(PromptRequest(sessionId: session.sessionId,
+      prompt: @[textBlock("one")]))
+    discard client.sendPrompt(PromptRequest(sessionId: session.sessionId,
+      prompt: @[textBlock("two")]))
+    check sent[].len == 4
+    var ids: seq[string] = @[]
+    for frame in sent[]:
+      check frame["jsonrpc"].getStr == "2.0"
+      let id = frame["id"].idText
+      check id.len > 0
+      check id notin ids
+      ids.add id
+
+  test "an id that is neither a string nor an integer reads as its JSON text":
+    check newJNull().idText == "null"
+    check (%1.5).idText == "1.5"
+    check decodeResponse("""{"jsonrpc": "2.0", "id": null, "result": {}}""").id == "null"
+
+  test "an error response raises even without a message or a code":
+    let bare = decodeResponse("""{"jsonrpc": "2.0", "id": "1", "error": {}}""")
+    check bare.errorCode == -32000
+    check bare.errorMessage == "ACP error"
+    expect AcpError:
+      bare.raiseIfError()
+    let odd = decodeResponse("""{"jsonrpc": "2.0", "id": "2", "error": """ &
+      """{"code": "oops", "message": "x", "data": {"detail": [1]}}}""")
+    check odd.errorCode == -32000
+    check odd.errorMessage == "x"
+    check odd.errorData == %*{"detail": [1]}
+    expect AcpError:
+      odd.raiseIfError()
+
+  test "every client request raises the agent's error response":
+    let sent = new seq[JsonNode]
+    var client = scriptedClient(sent, proc(rpcMethod: string): JsonNode =
+      %*{"error": {"code": -32603, "message": "refused: " & rpcMethod}})
+    expect AcpError:
+      discard client.initialize(InitializeRequest(protocolVersion: 1))
+    expect AcpError:
+      discard client.startSession(NewSessionRequest(cwd: "/w"))
+    expect AcpError:
+      discard client.sendPrompt(PromptRequest(sessionId: "s",
+        prompt: @[textBlock("x")]))
+    expect AcpError:
+      discard client.sendPromptStreaming(PromptRequest(sessionId: "s",
+        prompt: @[textBlock("x")]), nil)
+    check sent[].len == 4
+
+  test "decodeRequest reads the id, method and params a peer sent":
+    let request = """{"jsonrpc": "2.0", "id": "req-7", "method": "initialize", """ &
+      """"params": {"protocolVersion": 1}}"""
+    let decoded = decodeRequest(request)
+    check decoded.id == "req-7"
+    check decoded.rpcMethod == "initialize"
+    check decoded.params == %*{"protocolVersion": 1}
+    # The fake agent answers with the id of the request it decoded.
+    check parseJson(newFakeAcpTransport().send(request))["id"].getStr == "req-7"
+
+  test "frame ends a message with a newline and splitFrames recovers them":
+    check frame("{}") == "{}\n"
+    check splitFrames(frame("a") & frame("b")) == @["a", "b"]
+    check splitFrames("a\n\n\nb\n") == @["a", "b"]
+    check splitFrames("").len == 0
