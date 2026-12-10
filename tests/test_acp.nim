@@ -279,3 +279,84 @@ suite "nim-acp JSON-RPC framing":
     check splitFrames(frame("a") & frame("b")) == @["a", "b"]
     check splitFrames("a\n\n\nb\n") == @["a", "b"]
     check splitFrames("").len == 0
+
+suite "nim-acp content blocks":
+  test "content blocks encode to the ACP wire shape":
+    check contentBlockToJson(textBlock("hi")) == %*{"type": "text", "text": "hi"}
+    check contentBlockToJson(imageBlock("file:///a.png", "image/png")) ==
+      %*{"type": "image", "uri": "file:///a.png", "mimeType": "image/png"}
+    check contentBlockToJson(imageBlock("file:///b.png")) ==
+      %*{"type": "image", "uri": "file:///b.png"}
+    check contentBlockToJson(resourceBlock("file:///r.txt", "text/plain")) ==
+      %*{"type": "resource", "uri": "file:///r.txt", "mimeType": "text/plain"}
+    check contentBlockToJson(ContentBlock(kind: cbAudio, mimeType: "audio/wav",
+      data: "UklGRg==")) ==
+      %*{"type": "audio", "mimeType": "audio/wav", "data": "UklGRg=="}
+
+  test "content blocks decode from the ACP wire shape":
+    let image = contentBlockFromJson(
+      %*{"type": "image", "uri": "file:///a.png", "mimeType": "image/png"})
+    check image.kind == cbImage
+    check image.uri == "file:///a.png"
+    check image.mimeType == "image/png"
+    let audio = contentBlockFromJson(
+      %*{"type": "audio", "mimeType": "audio/wav", "data": "UklGRg=="})
+    check audio.kind == cbAudio
+    check audio.data == "UklGRg=="
+    check contentBlockFromJson(%*{"type": "resource",
+        "uri": "file:///r"}).kind == cbResource
+    let link = contentBlockFromJson(%*{"type": "resource_link",
+        "uri": "file:///l"})
+    check link.kind == cbResource
+    check link.uri == "file:///l"
+    let untyped = contentBlockFromJson(%*{"text": "bare"})
+    check untyped.kind == cbText
+    check untyped.text == "bare"
+    for item in [textBlock("t"), imageBlock("file:///i", "image/png"),
+                 resourceBlock("file:///r", "text/plain"),
+                 ContentBlock(kind: cbAudio, mimeType: "audio/wav",
+                     data: "AA==")]:
+      check contentBlockFromJson(contentBlockToJson(item)) == item
+
+  test "sendPrompt sends each prompt block in order":
+    let sent = new seq[JsonNode]
+    var client = scriptedClient(sent, proc(rpcMethod: string): JsonNode =
+      %*{"result": {"stopReason": "end_turn"}})
+    discard client.sendPrompt(PromptRequest(sessionId: "s-1",
+      prompt: @[textBlock("look"), imageBlock("file:///shot.png",
+          "image/png")]))
+    check sent[^1]["method"].getStr == "session/prompt"
+    check sent[^1]["params"] == %*{"sessionId": "s-1", "prompt": [
+      {"type": "text", "text": "look"},
+      {"type": "image", "uri": "file:///shot.png", "mimeType": "image/png"}]}
+
+suite "nim-acp stop reasons":
+  test "each stop reason round trips through its wire name":
+    for (reason, wire) in [(srEndTurn, "end_turn"), (srCancelled, "cancelled"),
+                           (srMaxTokens, "max_tokens"), (srError, "error")]:
+      check $reason == wire
+      check parseStopReason(wire) == reason
+    # A stop reason this model does not name ends the turn normally.
+    check parseStopReason("refusal") == srEndTurn
+
+  test "sendPrompt reports the stop reason the agent gave":
+    var client = newAcpClient(newFakeAcpTransport(@[
+      promptTurn(@[], stopReason = "cancelled"),
+      promptTurn(@[], stopReason = "error")]))
+    let session = client.startSession(NewSessionRequest(cwd: "/w"))
+    check client.sendPrompt(PromptRequest(sessionId: session.sessionId,
+      prompt: @[textBlock("one")])).stopReason == srCancelled
+    check client.sendPrompt(PromptRequest(sessionId: session.sessionId,
+      prompt: @[textBlock("two")])).stopReason == srError
+
+  test "a bare prompt result reads as the requested session and end_turn":
+    let sent = new seq[JsonNode]
+    var client = scriptedClient(sent, proc(rpcMethod: string): JsonNode =
+      %*{"result": {}})
+    let prompt = PromptRequest(sessionId: "s-9", prompt: @[textBlock("x")])
+    let buffered = client.sendPrompt(prompt)
+    check buffered.sessionId == "s-9"
+    check buffered.stopReason == srEndTurn
+    let streamed = client.sendPromptStreaming(prompt, nil)
+    check streamed.sessionId == "s-9"
+    check streamed.stopReason == srEndTurn
