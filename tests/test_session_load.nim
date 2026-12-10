@@ -189,3 +189,62 @@ suite "nim-acp session/load":
     check frame["params"]["cwd"].getStr() == "/work/repo"
     check frame["params"]["mcpServers"][0].getStr() == "mcp-a"
     check fake.loadedSessions == @["session-params"]
+
+  test "acp_session_load_over_a_plain_round_trip_collects_the_replay":
+    ## A client built from a bare round trip and a drain (no streaming
+    ## hook) gets the replay from the drain.  A replayed update that
+    ## omits ``sessionId`` belongs to the session that was asked for, and
+    ## a notification that is not a ``session/update`` is not part of the
+    ## transcript.
+    let replay = @[
+      encodeNotification(JsonRpcNotification(rpcMethod: "session/update",
+        params: %*{"sessionId": "session-plain",
+                   "update": messageChunk("stamped by the agent")})),
+      encodeNotification(JsonRpcNotification(rpcMethod: "session/update",
+        params: %*{"update": statusUpdate("completed")})),
+      encodeNotification(JsonRpcNotification(rpcMethod: "_agent/notice",
+        params: %*{"sessionId": "session-plain", "text": "not an update"}))]
+    var pending: seq[string] = @[]
+    var client = newAcpClient(proc(request: string): string =
+      let frame = parseJson(request)
+      if frame["method"].getStr == "initialize":
+        return $(%*{"jsonrpc": "2.0", "id": frame["id"], "result": {
+          "protocolVersion": 1, "agentCapabilities": {"loadSession": true}}})
+      pending = replay
+      $(%*{"jsonrpc": "2.0", "id": frame["id"], "result": newJNull()}),
+      drain = proc(): seq[string] =
+        result = pending
+        pending = @[])
+    discard client.initialize(InitializeRequest(protocolVersion: 1))
+    var seen: seq[SessionUpdateKind] = @[]
+    let loaded = client.loadSession(LoadSessionRequest(
+      sessionId: "session-plain"), proc(update: SessionUpdate) =
+      seen.add update.kind)
+    check loaded.sessionId == "session-plain"
+    check loaded.updates.len == 2
+    check loaded.updates[0].kind == sukAgentMessageChunk
+    check loaded.updates[0].content.text == "stamped by the agent"
+    check loaded.updates[1].kind == sukStatus
+    for update in loaded.updates:
+      check update.sessionId == "session-plain"
+    check seen == @[sukAgentMessageChunk, sukStatus]
+
+  test "acp_session_load_reports_the_session_id_the_agent_echoes":
+    ## ACP's ``session/load`` result is ``null``, and then the requested
+    ## id is the answer; an agent that echoes an id in an object result is
+    ## taken at its word.
+    for (answer, expected) in [(%*{"sessionId": "agent-side"}, "agent-side"),
+                               (newJNull(), "session-asked"),
+                               (%*{}, "session-asked")]:
+      let reply = answer
+      var client = newAcpClient(proc(request: string): string =
+        let frame = parseJson(request)
+        if frame["method"].getStr == "initialize":
+          return $(%*{"jsonrpc": "2.0", "id": frame["id"], "result": {
+            "agentCapabilities": {"loadSession": true}}})
+        $(%*{"jsonrpc": "2.0", "id": frame["id"], "result": reply}))
+      discard client.initialize(InitializeRequest(protocolVersion: 1))
+      let loaded = client.loadSession(LoadSessionRequest(
+        sessionId: "session-asked"))
+      check loaded.sessionId == expected
+      check loaded.updates.len == 0
