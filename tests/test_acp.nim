@@ -274,6 +274,20 @@ suite "nim-acp JSON-RPC framing":
     # The fake agent answers with the id of the request it decoded.
     check parseJson(newFakeAcpTransport().send(request))["id"].getStr == "req-7"
 
+  # JSON-RPC 2.0 lets a peer number its requests. A request id is read
+  # through `idText`, as a response id is, so an integer id keeps its full
+  # text, past the 32-bit range too, and the answer is matched by that text.
+  test "decodeRequest reads an integer id in full and the fake answers with it":
+    for wire in ["7", "10000000000", "-10000000000"]:
+      let request = "{\"jsonrpc\": \"2.0\", \"id\": " & wire &
+        ", \"method\": \"initialize\", \"params\": {\"protocolVersion\": 1}}"
+      let decoded = decodeRequest(request)
+      check decoded.id == wire
+      check decoded.rpcMethod == "initialize"
+      check decodeResponse(newFakeAcpTransport().send(request)).id == wire
+    # A frame without an id still decodes with none.
+    check decodeRequest("""{"jsonrpc": "2.0", "method": "x"}""").id == ""
+
   test "frame ends a message with a newline and splitFrames recovers them":
     check frame("{}") == "{}\n"
     check splitFrames(frame("a") & frame("b")) == @["a", "b"]

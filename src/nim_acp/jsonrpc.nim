@@ -59,8 +59,9 @@ proc decodeResponse*(text: string): JsonRpcResponse =
 
 proc decodeRequest*(text: string): JsonRpcRequest =
   let node = parseJson(text)
+  let idNode = node{"id"}
   JsonRpcRequest(
-    id: node{"id"}.getStr(""),
+    id: (if idNode.isNil: "" else: idNode.idText),
     rpcMethod: node{"method"}.getStr(""),
     params: node{"params"})
 
