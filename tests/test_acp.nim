@@ -205,6 +205,18 @@ proc scriptedClient(sent: ref seq[JsonNode];
     reply["id"] = frame["id"]
     $reply)
 
+# What `call` raised: the exception's type and message and, for an
+# `AcpServerError`, the agent's error code and data (as JSON text).
+proc raisedBy(call: proc()): tuple[kind, msg: string; code: int;
+    data: string] =
+  try:
+    call()
+  except AcpServerError as error:
+    result = ("AcpServerError", error.msg, error.code,
+      if error.data.isNil: "" else: $error.data)
+  except AcpError as error:
+    result = ("AcpError", error.msg, 0, "")
+
 suite "nim-acp JSON-RPC framing":
   test "every request carries JSON-RPC 2.0 and an id of its own":
     let sent = new seq[JsonNode]
@@ -263,6 +275,41 @@ suite "nim-acp JSON-RPC framing":
       discard client.sendPromptStreaming(PromptRequest(sessionId: "s",
         prompt: @[textBlock("x")]), nil)
     check sent[].len == 4
+
+  # jsonrpc's `raiseIfError` raises a plain `AcpError`, which keeps only the
+  # message; a client request raises the agent's error as an
+  # `AcpServerError`, which also carries the error's `code` and `data`.
+  test "every client request raises the agent's error with its code and data":
+    let data = %*{"sessionId": "s", "detail": ["pruned"]}
+    let refusal = proc(rpcMethod: string): JsonNode =
+      %*{"error": {"code": -32002, "message": "refused: " & rpcMethod,
+        "data": data}}
+    let sent = new seq[JsonNode]
+    var client = scriptedClient(sent, refusal)
+    # `session/load` reaches the agent only after a handshake that offers it.
+    var loader = scriptedClient(sent, proc(rpcMethod: string): JsonNode =
+      if rpcMethod == "initialize":
+        %*{"result": {"protocolVersion": 1,
+          "agentCapabilities": {"loadSession": true}}}
+      else: refusal(rpcMethod))
+    discard loader.initialize(InitializeRequest(protocolVersion: 1))
+    let raised = [
+      ("initialize", raisedBy(proc() =
+        discard client.initialize(InitializeRequest(protocolVersion: 1)))),
+      ("session/new", raisedBy(proc() =
+        discard client.startSession(NewSessionRequest(cwd: "/w")))),
+      ("session/prompt", raisedBy(proc() =
+        discard client.sendPrompt(PromptRequest(sessionId: "s",
+          prompt: @[textBlock("x")])))),
+      ("session/prompt", raisedBy(proc() =
+        discard client.sendPromptStreaming(PromptRequest(sessionId: "s",
+          prompt: @[textBlock("x")]), nil))),
+      ("session/load", raisedBy(proc() =
+        discard loader.loadSession(LoadSessionRequest(sessionId: "s"))))]
+    for (rpcMethod, error) in raised:
+      check error == (kind: "AcpServerError", msg: "refused: " & rpcMethod,
+        code: -32002, data: $data)
+    check sent[].len == 6
 
   test "decodeRequest reads the id, method and params a peer sent":
     let request = """{"jsonrpc": "2.0", "id": "req-7", "method": "initialize", """ &

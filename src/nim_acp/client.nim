@@ -284,6 +284,9 @@ type
 
 type
   AcpServerError* = object of AcpError
+    ## The agent's JSON-RPC error response to an :type:`AcpClient`
+    ## request: ``msg`` is the error's ``message``, and ``code`` and
+    ## ``data`` are its own (``data`` is nil when the error has none).
     code*: int
     data*: JsonNode
   AcpTransportClosedError* = object of AcpError
@@ -1043,6 +1046,17 @@ proc requestId(client: var AcpClient): string =
   result = $client.nextId
   inc client.nextId
 
+proc raiseIfServerError(response: JsonRpcResponse) =
+  ## Raise ``response``, when it is an error response, as an
+  ## :type:`AcpServerError` carrying the error's ``code`` and ``data``.
+  ## :proc:`raiseIfError` cannot name that type from ``jsonrpc.nim`` and
+  ## raises a plain :type:`AcpError`, which keeps only the message.
+  if response.errorMessage.len > 0:
+    var error = newException(AcpServerError, response.errorMessage)
+    error.code = response.errorCode
+    error.data = response.errorData
+    raise error
+
 proc parseCapabilities(node: JsonNode): AgentCapabilities =
   AgentCapabilities(
     streaming: node{"streaming"}.getBool(false),
@@ -1072,7 +1086,7 @@ proc initialize*(client: var AcpClient; req: InitializeRequest): InitializeRespo
   }
   let response = decodeResponse(client.roundTrip(encodeRequest(JsonRpcRequest(
     id: client.requestId(), rpcMethod: "initialize", params: params))))
-  response.raiseIfError()
+  response.raiseIfServerError()
   result = InitializeResponse(
     protocolVersion: response.result{"protocolVersion"}.wireInt32(1),
     agentCapabilities: parseCapabilities(response.result{"agentCapabilities"}),
@@ -1090,7 +1104,7 @@ proc startSession*(client: var AcpClient; req: NewSessionRequest): NewSessionRes
     id: client.requestId(),
     rpcMethod: "session/new",
     params: params))))
-  response.raiseIfError()
+  response.raiseIfServerError()
   NewSessionResponse(sessionId: response.result{"sessionId"}.getStr(""))
 
 proc sendPrompt*(client: var AcpClient; req: PromptRequest): PromptResponse =
@@ -1101,7 +1115,7 @@ proc sendPrompt*(client: var AcpClient; req: PromptRequest): PromptResponse =
     id: client.requestId(),
     rpcMethod: "session/prompt",
     params: %*{"sessionId": req.sessionId, "prompt": blocks}))))
-  response.raiseIfError()
+  response.raiseIfServerError()
   PromptResponse(
     sessionId: response.result{"sessionId"}.getStr(req.sessionId),
     stopReason: parseStopReason(response.result{"stopReason"}.getStr("end_turn")))
@@ -1223,7 +1237,7 @@ proc sendPromptStreaming*(client: var AcpClient; req: PromptRequest;
         except CatchableError:
           discard
   let response = decodeResponse(rawResponse)
-  response.raiseIfError()
+  response.raiseIfServerError()
   PromptResponse(
     sessionId: response.result{"sessionId"}.getStr(req.sessionId),
     stopReason: parseStopReason(response.result{"stopReason"}.getStr("end_turn")))
@@ -1318,7 +1332,7 @@ proc loadSession*(client: var AcpClient; req: LoadSessionRequest;
       for raw in client.drainNotifications():
         absorb(raw)
   let response = decodeResponse(rawResponse)
-  response.raiseIfError()
+  response.raiseIfServerError()
   # ACP's ``session/load`` result is ``null``; agents that echo the id
   # anyway are honoured, and the requested id is the fallback.
   let resolvedId =
