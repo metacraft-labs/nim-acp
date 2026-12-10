@@ -360,3 +360,169 @@ suite "nim-acp stop reasons":
     let streamed = client.sendPromptStreaming(prompt, nil)
     check streamed.sessionId == "s-9"
     check streamed.stopReason == srEndTurn
+
+proc sessionUpdateFrame(sessionId: string; update: JsonNode): string =
+  encodeNotification(JsonRpcNotification(rpcMethod: "session/update",
+    params: %*{"sessionId": sessionId, "update": update}))
+
+type PlainTransport = ref object of AcpTransport
+  ## A transport that overrides nothing, to observe the base defaults.
+
+suite "nim-acp initialize":
+  test "initialize sends the client's identity and capabilities":
+    let sent = new seq[JsonNode]
+    var client = scriptedClient(sent, proc(rpcMethod: string): JsonNode =
+      %*{"result": {"protocolVersion": 7, "agentCapabilities": {}}})
+    discard client.initialize(InitializeRequest(protocolVersion: 7,
+      clientInfo: ClientInfo(name: "editor", version: "2.3.4"),
+      clientCapabilities: ClientCapabilities(streaming: true, images: true,
+        audio: true, resources: true, permissions: true)))
+    check sent[0]["method"].getStr == "initialize"
+    check sent[0]["params"] == %*{
+      "protocolVersion": 7,
+      "clientInfo": {"name": "editor", "version": "2.3.4"},
+      "clientCapabilities": {"streaming": true, "images": true, "audio": true,
+        "resources": true, "permissions": true}}
+
+  test "initialize reads each capability the agent advertises":
+    let sent = new seq[JsonNode]
+    var client = scriptedClient(sent, proc(rpcMethod: string): JsonNode =
+      %*{"result": {"protocolVersion": 2, "_meta": {"agent": "scripted"},
+        "agentCapabilities": {"streaming": true, "text": false, "images": true,
+          "audio": true, "resourceLinks": true, "permissions": true,
+          "terminal": true, "loadSession": true,
+          "filesystem": {"readTextFile": false, "writeTextFile": true}}}})
+    let response = client.initialize(InitializeRequest(protocolVersion: 2))
+    check response.protocolVersion == 2
+    check response.rawMeta == %*{"agent": "scripted"}
+    let caps = response.agentCapabilities
+    check caps.streaming
+    check not caps.text
+    check caps.images
+    check caps.audio
+    check caps.resources
+    check caps.permissions
+    check caps.terminal
+    check caps.loadSession
+    check not caps.filesystemRead
+    check caps.filesystemWrite
+    check client.agentCapabilities == caps
+
+  test "initialize reads what the agent leaves out as the protocol defaults":
+    let sent = new seq[JsonNode]
+    var client = scriptedClient(sent, proc(rpcMethod: string): JsonNode =
+      %*{"result": {}})
+    let response = client.initialize(InitializeRequest(protocolVersion: 1))
+    check response.protocolVersion == 1
+    check response.rawMeta == nil
+    # Every agent handles text prompts; everything else is opt-in.
+    check response.agentCapabilities == AgentCapabilities(text: true)
+
+suite "nim-acp session updates":
+  test "updateFromJson reads every field of each update kind":
+    let call = updateFromJson(%*{"sessionId": "s", "update": {
+      "sessionUpdate": "tool_call", "toolCallId": "t-1", "title": "Build",
+      "rawInput": "make"}})
+    check call.kind == sukToolCall
+    check call.sessionId == "s"
+    check call.toolCallId == "t-1"
+    check call.title == "Build"
+    check call.rawInput == "make"
+    let node = %*{"sessionId": "s", "update": {
+      "sessionUpdate": "tool_call_update", "toolCallId": "t-1",
+      "status": "failed", "rawOutput": "exit 2"}}
+    let done = updateFromJson(node)
+    check done.kind == sukToolCallUpdate
+    check done.toolCallId == "t-1"
+    check done.status == "failed"
+    check done.rawOutput == "exit 2"
+    check done.raw == node
+    let status = updateFromJson(%*{"sessionId": "s", "update": {
+      "sessionUpdate": "status", "status": "idle"}})
+    check status.kind == sukStatus
+    check status.status == "idle"
+    let ask = updateFromJson(%*{"sessionId": "s", "update": {
+      "sessionUpdate": "permission_request", "id": "p-1",
+      "title": "Write file?",
+      "options": [{"id": "allow", "title": "Allow", "kind": "allow_once"},
+                  {"id": "deny", "title": "Deny", "kind": "reject_once"}]}})
+    check ask.kind == sukPermissionRequest
+    check ask.permission == PermissionRequest(id: "p-1", sessionId: "s",
+      title: "Write file?", options: @[
+        PermissionOption(id: "allow", title: "Allow", kind: "allow_once"),
+        PermissionOption(id: "deny", title: "Deny", kind: "reject_once")])
+    check updateFromJson(%*{"sessionId": "s", "update": {
+      "sessionUpdate": "plan"}}).kind == sukCustom
+
+  test "subscribers receive only their own session's updates, every handler":
+    let frames = @[
+      sessionUpdateFrame("a", messageChunk("a1")),
+      sessionUpdateFrame("b", messageChunk("b1")),
+      sessionUpdateFrame("a", messageChunk("a2"))]
+    var client = newAcpClient(proc(request: string): string = "",
+      drain = proc(): seq[string] = frames)
+    var seen: seq[string] = @[]
+    client.subscribeUpdates("a", proc(update: SessionUpdate) =
+      seen.add "first:" & update.content.text)
+    client.subscribeUpdates("a", proc(update: SessionUpdate) =
+      seen.add "second:" & update.content.text)
+    client.subscribeUpdates("b", proc(update: SessionUpdate) =
+      seen.add "b:" & update.content.text)
+    check client.drainUpdates().len == 3
+    check seen == @["first:a1", "second:a1", "b:b1", "first:a2", "second:a2"]
+
+suite "nim-acp streaming prompt":
+  test "sendPromptStreaming feeds onUpdate and subscribers":
+    let fake = newFakeAcpTransport(@[promptTurn(@[messageChunk("partial"),
+      statusUpdate("completed")], stopReason = "max_tokens")])
+    var client = newAcpClient(fake)
+    let session = client.startSession(NewSessionRequest(cwd: "/w"))
+    var subscribed: seq[SessionUpdateKind] = @[]
+    client.subscribeUpdates(session.sessionId, proc(update: SessionUpdate) =
+      subscribed.add update.kind)
+    var streamed: seq[SessionUpdateKind] = @[]
+    let response = client.sendPromptStreaming(PromptRequest(
+      sessionId: session.sessionId, prompt: @[textBlock("go")]),
+      proc(update: SessionUpdate) = streamed.add update.kind)
+    check response.stopReason == srMaxTokens
+    check streamed == @[sukAgentMessageChunk, sukStatus]
+    check subscribed == @[sukAgentMessageChunk, sukStatus]
+
+  test "sendPromptStreaming over a plain round trip still delivers every update":
+    let fake = newFakeAcpTransport(@[promptTurn(@[messageChunk("partial"),
+      statusUpdate("completed")])])
+    var client = newAcpClient(proc(request: string): string = fake.send(
+        request),
+      drain = proc(): seq[string] = fake.drain())
+    let session = client.startSession(NewSessionRequest(cwd: "/w"))
+    var subscribed: seq[SessionUpdateKind] = @[]
+    client.subscribeUpdates(session.sessionId, proc(update: SessionUpdate) =
+      subscribed.add update.kind)
+    var streamed: seq[SessionUpdateKind] = @[]
+    let response = client.sendPromptStreaming(PromptRequest(
+      sessionId: session.sessionId, prompt: @[textBlock("go")]),
+      proc(update: SessionUpdate) = streamed.add update.kind)
+    check response.stopReason == srEndTurn
+    check streamed == @[sukAgentMessageChunk, sukStatus]
+    check subscribed == @[sukAgentMessageChunk, sukStatus]
+
+  test "sendPromptStreaming raises the agent's error":
+    var client = newAcpClient(newFakeAcpTransport(@[
+      promptTurn(@[], errorMessage = "agent failed")]))
+    expect AcpError:
+      discard client.sendPromptStreaming(PromptRequest(sessionId: "s",
+        prompt: @[textBlock("go")]), proc(update: SessionUpdate) = discard)
+
+suite "nim-acp transports":
+  test "connect refuses a custom or in-memory connection without a transport":
+    for kind in [atkCustom, atkInMemory]:
+      expect AcpError:
+        discard connect(AcpConnectConfig(kind: kind))
+
+  test "a transport that overrides nothing is request/response only":
+    let plain = PlainTransport()
+    check plain.capabilities == AcpTransportCapabilities(kind: atkCustom,
+      requestResponse: true)
+    check plain.drain().len == 0
+    expect AcpError:
+      discard plain.send("{}")
