@@ -88,7 +88,10 @@
 ## canonical recipes: the nix dev shell puts ``nim`` + ``gcc`` on
 ## ``PATH``, so the weak-local PATH resolver is the right default.
 ## Without it ``repro build`` refuses to run with "typed tool
-## provisioning is required for uses declarations".
+## provisioning is required for uses declarations". On Windows there is
+## no dev shell, so nothing puts ``node`` on ``PATH`` for the JS test
+## edges; ``repro-tool-provisioning.toml`` beside this file realizes it
+## from its release archive there (a recipe cannot carry that override).
 
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env

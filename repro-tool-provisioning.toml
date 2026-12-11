@@ -1,0 +1,23 @@
+# Per-tool provisioning overrides that every checkout of nim-acp needs,
+# whether it is built on its own (as CI checks it out) or inside a workspace.
+# `repro.nim` cannot carry an override: a recipe names the tools a project
+# uses, never where they come from. This file holds the `schema` line and the
+# override tables only; any other key is refused.
+#
+# `repro.nim` sets `defaultToolProvisioning "path"`, which takes every tool
+# from PATH and never falls back to another source. On Linux and macOS the
+# flake dev shell puts `node` on PATH. On Windows there is no dev shell
+# (`useFlakeDevShell()` is `when not defined(windows)`), so nothing supplies
+# the `node >=20` that the JS test edges (`nim_acp.js_test_execute.*`) run
+# under, and `repro test` refuses with "node ... was not found in PATH while
+# --tool-provisioning=path is active". Here `node` is realized from the
+# sha256-pinned nodejs.org archive that reprobuild's `node` package declares
+# for Windows (24.16.0). Everything else still comes from PATH.
+#
+# The OS table applies to every Windows CPU. The CI legs run an x64 engine,
+# also on ARM64 runners under emulation, and an x64 engine selects the
+# x86_64-windows archive. Linux and macOS ignore this table.
+schema = "reprobuild.project.tool-provisioning.v1"
+
+[tool-provisioning.overrides.windows]
+node = "tarball"
