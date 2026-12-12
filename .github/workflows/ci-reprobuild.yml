@@ -324,7 +324,18 @@ jobs:
         # A bare `repro build`: the native test binaries and the JS
         # modules declared in `repro.nim`. `just build` is this same
         # command, so no separate `just build` step runs here.
-        run: dev-exec repro build ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || '' }}
+        #
+        # Windows x64 realizes the declared `nim` and `gcc` from the archives
+        # their stdlib packages declare for x86_64-windows (the same Nim 2.2.10
+        # and WinLibs GCC 16.1.0 archives the engine compiles recipes with).
+        # This leg installs the fleet pin's prerelease, which builds nothing
+        # and so puts no Nim or GCC on PATH, and path mode never falls back.
+        # The override is on this leg's commands, not in
+        # repro-tool-provisioning.toml: a `x86_64-windows` table is selected
+        # by the engine's CPU, and the windows-arm64 leg runs the x64 engine
+        # under emulation, so it would apply there too. Keep `repro test`
+        # below in step.
+        run: dev-exec repro build ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || (runner.os == 'Windows' && matrix.arch == 'x64') && '--tool-provisioning-for=nim=tarball --tool-provisioning-for=gcc=tarball' || '' }}
 
       - name: Refresh authentication before repro test
         uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
@@ -335,8 +346,9 @@ jobs:
 
       - name: repro test
         # Materialises the `test` collection (native and JS legs). `just
-        # test` is this same command.
-        run: dev-exec repro test ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || '' }}
+        # test` is this same command. The Windows x64 flags are the ones
+        # `repro build` above takes, for the same reason.
+        run: dev-exec repro test ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || (runner.os == 'Windows' && matrix.arch == 'x64') && '--tool-provisioning-for=nim=tarball --tool-provisioning-for=gcc=tarball' || '' }}
 
       - name: Observe native Darwin cleanup after original failure
         if: ${{ failure() && runner.os == 'macOS' }}
