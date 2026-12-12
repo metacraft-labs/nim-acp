@@ -1,6 +1,6 @@
 ## Reprobuild project file for nim-acp.
 ##
-## **Typed-Cross-Project-Deps rollout, Wave-0 leaf.** ``nim-acp`` is a
+## **A leaf package.** ``nim-acp`` is a
 ## pure-Nim leaf library — the Agent Client Protocol (ACP) data model,
 ## JSON-RPC framing, typed client, and deterministic fake / native-stdio
 ## transports. Its ``src/`` tree imports only the Nim stdlib and its own
@@ -11,9 +11,8 @@
 ## and full native/JavaScript gates also run with that sibling unavailable.
 ## The ``uses:`` block therefore declares only the toolchain floor.
 ##
-## A Mode 1 / Mode 3 hybrid (per
-## ``reprobuild-specs/Three-Mode-Convention-System.md``) modelled on the
-## canonical ``runquota/repro.nim`` /
+## A recipe that declares its toolchain floor and a typed test graph,
+## modelled on the canonical ``runquota/repro.nim`` /
 ## ``codetracer-trace-format-nim/repro.nim`` /
 ## ``nim-stackable-hooks/repro.nim`` recipes:
 ##
@@ -27,10 +26,9 @@
 ## * Emits, per test file under ``tests/``, a BUILD edge
 ##   (``buildNimUnittest.build``) that compiles ``build/test-bin/<stem>``
 ##   and an EXECUTE edge (``edge.testBinary.run``) that runs it — the
-##   two-edge test template from ``reprobuild-specs/Package-Model.md``
-##   §"The test template", exactly as reprobuild's own ``repro.nim`` does
-##   it. The BUILD halves collect into ``test-builds`` and the EXECUTE
-##   halves into ``test`` so ``repro build test`` / ``repro test``
+##   two-edge test template reprobuild's own ``repro.nim`` uses. The
+##   BUILD halves collect into ``test-builds`` and the EXECUTE halves into
+##   ``test`` so ``repro build test`` / ``repro test``
 ##   materialise the runnable closure.
 ##
 ## **``--path:src``.** The existing ``config.nims`` owns worktree-local
@@ -50,10 +48,8 @@
 ##
 ##   * ``test_acp.nim`` — imports ``std/json``, ``unittest``, ``nim_acp``.
 ##     No OS gate; exercises the in-memory ``newFakeAcpTransport`` and the
-##     typed client. Portable native test; runs everywhere. (The repo
-##     also compiles it under ``nim js`` in ``just build-js``, but the
-##     two-edge template compiles the native binary — the same native
-##     ``nim c -r`` the ``test-native`` task runs.)
+##     typed client. Portable native test; runs everywhere. It is also
+##     one of the two JS modules (below).
 ##   * ``test_inject_prompt.nim`` — opens with
 ##     ``when defined(js): {.error: "Inject-prompt tests are
 ##     native-only.".}``; imports ``std/[os, times, locks]`` and spawns a
@@ -78,11 +74,24 @@
 ## Justfile only spells it out for ``test_inject_prompt``; it is harmless
 ## for the other two).
 ##
+## **JavaScript back-end.** ``just build`` / ``just test`` also run the JS
+## matrix: ``build-js`` compiles ``test_acp`` and ``test_session_load`` for
+## the browser (compile-only) and ``test-js`` compiles them for Node and runs
+## them. The graph carries both: typed ``nim.js`` compile edges, and for the
+## Node half a ``node`` execute edge that runs ``tools/nim-js-test-gate.cjs``
+## on the emitted module, so a JS run is judged by the same rule (failure
+## sentinels, exit status, an ``[OK]`` line) in both lanes. They collect into
+## ``js-build`` / ``js-test-builds`` / ``js-test`` and also join
+## ``test-builds`` / ``test``.
+##
 ## **Tool provisioning.** ``defaultToolProvisioning "path"`` matches the
 ## canonical recipes: the nix dev shell puts ``nim`` + ``gcc`` on
 ## ``PATH``, so the weak-local PATH resolver is the right default.
 ## Without it ``repro build`` refuses to run with "typed tool
-## provisioning is required for uses declarations".
+## provisioning is required for uses declarations". On Windows there is
+## no dev shell, so nothing puts ``node`` on ``PATH`` for the JS test
+## edges; ``repro-tool-provisioning.toml`` beside this file realizes it
+## from its release archive there (a recipe cannot carry that override).
 
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env
@@ -124,6 +133,14 @@ const portableTestSpecs: seq[AcpTestSpec] = @[
     binary: "build/test-bin/test_send_with_stream"),
 ]
 
+# The JS matrix: ``build-js`` compiles these for the browser target and
+# ``test-js`` compiles them for Node and runs them. Keep in step with the
+# ``Justfile``'s ``build-js`` / ``test-js`` recipes.
+const acpJsStems: seq[string] = @["test_acp", "test_session_load"]
+
+# The JS pass/fail rule, shared with the ``Justfile``'s ``test-js`` recipe.
+const JsTestGate = "tools/nim-js-test-gate.cjs"
+
 package nim_acp:
   devEnv:
     when not defined(windows):
@@ -138,7 +155,9 @@ package nim_acp:
     # Mirrors the nimble file's ``requires "nim >= 2.0.0"`` (the nix dev
     # shell supplies Nim 2.2.x).
     "nim >=2.0"
-    # The unchanged legacy cross-checks run Just and Nim's Node.js tests.
+    # ``node`` runs the JS test edges. ``just`` is declared so the
+    # ``Justfile`` runs inside this environment on every host: on Windows
+    # nothing else puts it on the PATH.
     "just >=1"
     "node >=20"
     when defined(windows):
@@ -159,7 +178,7 @@ package nim_acp:
   library nim_acp
 
   build:
-    # Two-edge test template (Package-Model.md §"The test template"): one
+    # Reprobuild's two-edge test template: one
     # compile-only BUILD edge + one EXECUTE edge per test file. BUILD
     # halves collect into ``test-builds`` (compile-only verification);
     # EXECUTE halves collect into ``test`` so ``repro test`` /
@@ -218,6 +237,55 @@ package nim_acp:
     for spec in portableTestSpecs:
       emitTestPair(spec.source, spec.binary, spec.mm,
         testBuildActions, testExecuteActions)
+
+    # --- JavaScript back-end -------------------------------------------------
+    # ``build-js``: ``nim js`` for the browser target (no ``-d:nodejs``),
+    # compile-only, exactly as the recipe does; nothing runs the output.
+    var jsBuildActions: seq[BuildActionDef] = @[]
+    for stem in acpJsStems:
+      jsBuildActions.add(nim.js(
+        source = "tests/" & stem & ".nim",
+        # ``.browser.js``: the implicit target name is the output basename,
+        # and the ``test-js`` edges below emit ``<stem>.js``.
+        output = "build/js/" & stem & ".browser.js",
+        paths = @["src"],
+        actionId = "nim_acp.js_build." & stem,
+        extraInputs = @["src", "nim_acp.nimble", "config.nims"]))
+
+    # ``test-js``: ``nim js -r`` implies ``-d:nodejs`` (it makes a failing
+    # ``unittest`` exit non-zero under Node), so the compile edge adds it
+    # itself. The execute edge runs the emitted module through
+    # ``tools/nim-js-test-gate.cjs``, the same pass/fail rule the direct
+    # ``just test-js`` recipe applies: no failure sentinel, Node exits 0, and
+    # at least one ``[OK]`` line. Node's exit status alone would pass a module
+    # that registered no test at all.
+    var jsTestBuildActions: seq[BuildActionDef] = @[]
+    var jsTestExecuteActions: seq[BuildActionDef] = @[]
+    for stem in acpJsStems:
+      let jsOut = "build/js-test/" & stem & ".js"
+      let jsTestBuildEdge = nim.js(
+        source = "tests/" & stem & ".nim",
+        output = jsOut,
+        defines = @["nodejs"],
+        paths = @["src"],
+        actionId = "nim_acp.js_test_build." & stem,
+        extraInputs = @["src", "nim_acp.nimble", "config.nims"])
+      let jsTestExecuteEdge = node(
+        args = @[JsTestGate, jsOut],
+        actionId = "nim_acp.js_test_execute." & stem,
+        after = @[jsTestBuildEdge],
+        extraInputs = @[JsTestGate, jsOut])
+      jsTestBuildActions.add(jsTestBuildEdge)
+      jsTestExecuteActions.add(jsTestExecuteEdge)
+
+    discard collect("js-build", jsBuildActions)
+    discard collect("js-test-builds", jsTestBuildActions)
+    discard collect("js-test", jsTestExecuteActions)
+    # ``just build`` / ``just test`` span both back-ends, so the JS halves also
+    # join the collections a bare ``repro build`` and ``repro test`` run.
+    testBuildActions.add(jsBuildActions)
+    testBuildActions.add(jsTestBuildActions)
+    testExecuteActions.add(jsTestExecuteActions)
 
     discard collect("test", testExecuteActions)
     discard collect("test-builds", testBuildActions)

@@ -4,6 +4,9 @@ on:
   push:
     branches: [main, dev, stable]
   pull_request:
+    # Named bases: an unfiltered trigger also runs on pull requests into `agents`,
+    # which runs no CI (branching policy, "`agents` Has No CI").
+    branches: [main, dev, stable]
 
 # Cancel superseded PR runs only: a new push to a PR makes its previous run
 # moot, and stale runs otherwise hold scarce self-hosted runners. Every other
@@ -55,8 +58,11 @@ jobs:
             const root=require('path').join(process.env.GITHUB_WORKSPACE,'nim-acp');
             const capture=require(require('path').join(root,'ci','capture-linux-cgroup.cjs'));
             await capture({core,phase:'before',temporary:process.env.RUNNER_TEMP,priorJobStatus:process.env.ACP_PRIOR_JOB_STATUS});
-      - id: original_tests
-        run: nix develop --command just test 2>&1 | tee test.log
+      # No `just test` step: `just test` is `repro test`, which the
+      # `CI (reprobuild)` workflow runs on these same runners. This job keeps
+      # the checks that workflow does not run.
+      - name: Qualify native owned process group outcomes
+        run: nix develop --command bash tools/test-owned-posix-group-outcomes.sh 2>&1 | tee native-group-controls.log
         shell: bash
       - name: Observe Linux kernel limits after the owning phase
         if: always() && runner.os == 'Linux' && steps.linux_resources_before.outputs.receipt_path != ''
@@ -80,32 +86,12 @@ jobs:
             ${{ steps.linux_resources_before.outputs.receipt_path }}/before.json
             ${{ steps.linux_resources_before.outputs.receipt_path }}/after.json
           if-no-files-found: warn
-      - name: Qualify native owned process group outcomes
-        if: ${{ always() && (steps.original_tests.outcome == 'success' || steps.original_tests.outcome == 'failure') }}
-        run: nix develop --command bash tools/test-owned-posix-group-outcomes.sh 2>&1 | tee native-group-controls.log
-        shell: bash
       - name: Retain native process group control evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: native-group-controls-${{ join(matrix.runner, '-') }}
           path: nim-acp/native-group-controls.log
-          if-no-files-found: warn
-      - name: Observe native Darwin admission after original test failure
-        if: ${{ failure() && runner.os == 'macOS' && steps.original_tests.outcome == 'failure' }}
-        run: nix develop --command nim c -r -d:acpAdmissionDiagnostics --nimcache:.nimcache/tests/acp-admission-diagnostic --out:build/test_send_with_stream_admission_diagnostic --path:src tests/test_send_with_stream.nim 2>&1 | tee admission-diagnostic.log
-        shell: bash
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: test-log-${{ join(matrix.runner, '-') }}
-          path: nim-acp/test.log
-      - name: Retain native admission diagnostic log
-        if: ${{ always() && runner.os == 'macOS' && steps.original_tests.outcome == 'failure' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: admission-diagnostic-${{ join(matrix.runner, '-') }}
-          path: nim-acp/admission-diagnostic.log
           if-no-files-found: warn
 
   lint:

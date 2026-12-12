@@ -1,18 +1,12 @@
 name: CI (reprobuild)
 
-# Additive side-by-side CI run that re-plays the project's
-# deterministic dev env through reprobuild instead of `nix develop` or
-# `env.ps1`. Runs alongside the existing `ci.yml` (`nix`) and any
-# `windows-build.yml` (`windows-diy`) entries so regressions in either
-# of the older paths still gate merges — see
-# `codetracer-specs/Repo-Requirements.md` §2.9 and
-# `metacraft-dev-guidelines/policies/ci-shared-dev-env.md` §4 for the
-# rollout shape.
+# Builds and tests the project through reprobuild on every supported
+# host: `repro build` and `repro test`, which are what `just build` and
+# `just test` run. `ci.yml` keeps the jobs that are not the test suite (lint,
+# `nix build`); a `just test` job there would repeat this workflow.
 #
-# The `setup-dev-env` composite action accepts `env-flavor: reprobuild`
-# (target state per the policy). When the action's reprobuild branch
-# lands, this workflow exercises it end-to-end on every supported
-# host without any other repo-side change.
+# The dev env comes from the `setup-dev-env` composite action with
+# `env-flavor: reprobuild`.
 
 on:
   push:
@@ -88,14 +82,22 @@ jobs:
           test "$own_sha" = "$GITHUB_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=no)"
           own_root="$(git rev-parse --show-toplevel)"
+          # The engine is the fleet pin, the revision setup-dev-env@dev installs
+          # by default (its pins/reprobuild.json). This step runs before
+          # setup-dev-env, so it reads the pin from the same ref; setup-dev-env
+          # admits the package below only if it is that pin's.
+          repro_rev="$(nix eval --raw github:metacraft-labs/metacraft-github-actions/dev#pins.reprobuild.rev)"
+          [[ "$repro_rev" =~ ^[0-9a-f]{40}$ ]]
+          printf 'rev=%s\n' "$repro_rev" >> "$GITHUB_OUTPUT"
           receipt="$(mktemp -d "$RUNNER_TEMP/acp-repro-runtime-receipt.XXXXXXXXXX")"
           printf 'receipt_path=%s\n' "$receipt" >> "$GITHUB_OUTPUT"
           receipt_python_out="$(nix build --no-link --print-out-paths --no-update-lock-file "git+file://$own_root?rev=$own_sha&shallow=1#ci-receipt-python")"
           test -x "$receipt_python_out/bin/python3"
           receipt_python="$receipt_python_out/bin/python3"
           package_json="$receipt/package-raw.json"
-          "$receipt_python" ci/observe_linux_runtime_build.py --receipt-directory "$receipt" -- nix build --no-link --json --no-update-lock-file 'github:metacraft-labs/reprobuild/84b459adda91535f0b89424dfc95aa34bfa67a32#reprobuild' > "$package_json"
+          "$receipt_python" ci/observe_linux_runtime_build.py --receipt-directory "$receipt" -- nix build --no-link --json --no-update-lock-file "github:metacraft-labs/reprobuild/${repro_rev}#reprobuild" > "$package_json"
           package="$("$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert len(x)==1; print(x[0]["outputs"]["out"])' "$package_json")"
+          printf 'package=%s\n' "$package" >> "$GITHUB_OUTPUT"
           # A self-hosted runner may retain receipts from earlier jobs. Allocate
           # exclusively and export this job's path without touching prior evidence.
           printf '%s\n' "$receipt_python_out" > "$receipt/python-output.txt"
@@ -119,11 +121,11 @@ jobs:
             printf 'REPROBUILD_BOOTSTRAP_PYTHON=%s\n' "$receipt_python"
           } >> "$GITHUB_ENV"
           printf '%s/bin\n' "$package" >> "$GITHUB_PATH"
-          nix flake metadata --json --no-update-lock-file 'github:metacraft-labs/reprobuild/84b459adda91535f0b89424dfc95aa34bfa67a32' > "$receipt/source-raw.json"
-          "$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["locked"]["rev"]=="84b459adda91535f0b89424dfc95aa34bfa67a32"; print(json.dumps({"locked":x["locked"],"path":x["path"]},indent=2))' "$receipt/source-raw.json" > "$receipt/source.json"
-          source_root="$("$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["locked"]["rev"]=="84b459adda91535f0b89424dfc95aa34bfa67a32"; print(x["path"])' "$receipt/source-raw.json")"
-          nix flake prefetch --json --no-update-lock-file 'github:metacraft-labs/reprobuild/84b459adda91535f0b89424dfc95aa34bfa67a32' > "$receipt/source-prefetch.json"
-          "$receipt_python" -c 'import json,sys; metadata=json.load(open(sys.argv[1])); prefetch=json.load(open(sys.argv[2])); assert metadata["locked"]["rev"]=="84b459adda91535f0b89424dfc95aa34bfa67a32"; assert prefetch["storePath"]==metadata["path"]; assert prefetch["hash"]==metadata["locked"]["narHash"]' "$receipt/source-raw.json" "$receipt/source-prefetch.json"
+          nix flake metadata --json --no-update-lock-file "github:metacraft-labs/reprobuild/${repro_rev}" > "$receipt/source-raw.json"
+          "$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["locked"]["rev"]==sys.argv[2]; print(json.dumps({"locked":x["locked"],"path":x["path"]},indent=2))' "$receipt/source-raw.json" "$repro_rev" > "$receipt/source.json"
+          source_root="$("$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["locked"]["rev"]==sys.argv[2]; print(x["path"])' "$receipt/source-raw.json" "$repro_rev")"
+          nix flake prefetch --json --no-update-lock-file "github:metacraft-labs/reprobuild/${repro_rev}" > "$receipt/source-prefetch.json"
+          "$receipt_python" -c 'import json,sys; metadata=json.load(open(sys.argv[1])); prefetch=json.load(open(sys.argv[2])); assert metadata["locked"]["rev"]==sys.argv[3]; assert prefetch["storePath"]==metadata["path"]; assert prefetch["hash"]==metadata["locked"]["narHash"]' "$receipt/source-raw.json" "$receipt/source-prefetch.json" "$repro_rev"
           nix hash path --type sha256 --sri "$source_root" > "$receipt/source-realized-nar-hash.txt"
           "$receipt_python" -c 'import json,sys; metadata=json.load(open(sys.argv[1])); assert open(sys.argv[2]).read().strip()==metadata["locked"]["narHash"]' "$receipt/source-raw.json" "$receipt/source-realized-nar-hash.txt"
           sha256sum "$source_root/flake.nix" "$source_root/flake.lock" "$package/bin/repro" "$package/bin/.repro-wrapped" "$package/bin/.reprobuild-wrapped" "$package/libexec/reprobuild-nix-daemon" | tee "$receipt/identities.sha256"
@@ -138,7 +140,7 @@ jobs:
           # The standalone CLI package does not carry the RunQuota daemon.
           # Select its public package through this exact SDK's locked input, so
           # the SDK's follows graph and source revision govern the daemon too.
-          runquota_expr="(builtins.getFlake \"github:metacraft-labs/reprobuild/84b459adda91535f0b89424dfc95aa34bfa67a32\").inputs.runquota-src.packages.$runtime_system.default"
+          runquota_expr="(builtins.getFlake \"github:metacraft-labs/reprobuild/${repro_rev}\").inputs.runquota-src.packages.$runtime_system.default"
           nix build --no-link --json --no-update-lock-file --expr "$runquota_expr" > "$receipt/runquota-package-raw.json"
           runquota_package="$("$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert len(x)==1; print(x[0]["outputs"]["out"])' "$receipt/runquota-package-raw.json")"
           runquota_drv="$("$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert len(x)==1; print(x[0]["drvPath"])' "$receipt/runquota-package-raw.json")"
@@ -146,10 +148,10 @@ jobs:
           runquota_drv_source="$("$receipt_python" ci/nix_derivation.py "$receipt/runquota-derivation-raw.json" "$runquota_drv" "$runquota_package" "$runtime_system")"
           nix hash path --type sha256 --sri "$runquota_drv_source" > "$receipt/runquota-derivation-source-nar-hash.txt"
           nix path-info --json --recursive "$runquota_package" > "$receipt/runquota-closure.json"
-          "$receipt_python" - "$source_root" "$receipt" "$runquota_package" "$runquota_drv" "$runtime_system" <<'PY_RUNQUOTA'
+          "$receipt_python" - "$source_root" "$receipt" "$runquota_package" "$runquota_drv" "$runtime_system" "$repro_rev" <<'PY_RUNQUOTA'
           import hashlib,json,os,sys
           from pathlib import Path
-          source,receipt,package,drv,system=sys.argv[1:];receipt=Path(receipt);package=Path(package)
+          source,receipt,package,drv,system,sdk=sys.argv[1:];receipt=Path(receipt);package=Path(package)
           lock=json.loads((Path(source)/'flake.lock').read_text());node=lock['nodes'][lock['nodes'][lock['root']]['inputs']['runquota-src']]['locked']
           assert node['type']=='github' and node['owner']=='metacraft-labs' and node['repo']=='runquota' and len(node['rev'])==40
           assert (receipt/'runquota-derivation-source-nar-hash.txt').read_text().strip()==node['narHash']
@@ -160,7 +162,7 @@ jobs:
               images[name]=hashlib.sha256(body).hexdigest()
           closure=json.loads((receipt/'runquota-closure.json').read_text());rows=closure if isinstance(closure,list) else [dict(value,path=key) for key,value in closure.items()]
           assert any(row['path']==str(package) for row in rows)
-          (receipt/'runquota-identity.json').write_text(json.dumps({'selectedSDK':'84b459adda91535f0b89424dfc95aa34bfa67a32','lockedRunQuotaInput':node,'system':system,'package':str(package),'drvPath':drv,'imagesSHA256':images,'closureSHA256':hashlib.sha256((receipt/'runquota-closure.json').read_bytes()).hexdigest()},indent=2)+'\n')
+          (receipt/'runquota-identity.json').write_text(json.dumps({'selectedSDK':sdk,'lockedRunQuotaInput':node,'system':system,'package':str(package),'drvPath':drv,'imagesSHA256':images,'closureSHA256':hashlib.sha256((receipt/'runquota-closure.json').read_bytes()).hexdigest()},indent=2)+'\n')
           PY_RUNQUOTA
           printf 'RUNQUOTAD_BIN=%s/bin/runquotad\n' "$runquota_package" >> "$GITHUB_ENV"
           printf '%s/bin\n' "$runquota_package" >> "$GITHUB_PATH"
@@ -175,8 +177,12 @@ jobs:
           retention-days: 7
 
       # Setup consumes Repro to materialize this environment. Acquire the exact
-      # declared Linux package first. Setup then source-builds the same fleet
-      # revision on every leg, so no leg falls back to a release install.
+      # declared Linux package first and hand it to setup as `repro-package`:
+      # setup admits it only if it is the pinned flake's own package output and
+      # then builds nothing, so the Linux legs build the engine once. The other
+      # legs install the same fleet revision themselves (source build, or the
+      # Windows pin prerelease); the pin is a commit, so no leg installs a
+      # release.
 
       # Mint a second installation token immediately before setup-dev-env.
       # On the Linux lane the Nix build of the reprobuild package above is not
@@ -185,8 +191,7 @@ jobs:
       # clone failed with "could not read Username" on a 61-minute-old token).
       # The `app-id`/`app-private-key` broker rotates only the Nix credential;
       # setup-dev-env's Git CLI credential stays `gh-token` and cannot be
-      # rotated while it runs (metacraft-pm issue
-      # 2026-11-12-shared-actions-git-cli-credential-expires-an-hour-after-gh-token-and-the-broker-cannot-rotate-it).
+      # rotated while it runs.
       # The first token (ci_token) stays for the steps before this one.
       - name: Mint a fresh installation token for setup-dev-env
         id: ci_token_setup
@@ -200,26 +205,21 @@ jobs:
         # setup-dev-env clones the siblings listed in .github/sibling-repos
         # (codetracer-trace-format, codetracer-trace-format-nim) at the
         # workspace-lock-pinned revisions before materialising the env.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@8ee1026a5d427a7aa5cf8c036fab12cb3d009503
+        id: dev-env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         env:
           WINDOWS_DIY_ARCH_OVERRIDE: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
         with:
           env-flavor: reprobuild
-          # The Reprobuild engine is the fleet pin: the `reprobuild` input of
-          # nixos-modules' (metacraft-labs/devops-modules) flake.lock. Every leg builds that revision from
-          # source (Windows ARM64 as x64 under emulation), so CI runs the
-          # engine the fleet runs; a release install would not. The companion
-          # pins are that revision's own flake.lock entries. These literals
-          # follow nixos-modules and are replaced when the pin moves into infra.
-          # The Linux runtime step above binds the Nix package of this same
-          # revision; tests/test_ci_engine_reads_committed_lock.py checks that
-          # both name one engine, that it reads the committed v3 lock, and that
-          # the companion pins match it.
-          repro-from-source: "true"
-          repro-build-pin: 84b459adda91535f0b89424dfc95aa34bfa67a32
-          repro-runquota-pin: f9e1a4d3f3ba7840aefe56883127653af9c5a608
-          repro-io-mon-pin: 35829647d603b481276d2632b39ec2a9ce3625b2
-          repro-stackable-hooks-pin: c1d55ce33fb2a29e4cf8d8bdbe1713f355370d0a
+          # The Reprobuild engine is the fleet pin, the action's default:
+          # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
+          # built against the bootstrap libraries that pinned revision locks
+          # (Windows ARM64 as x64 under emulation). The Linux runtime step above
+          # binds the Nix package of the same revision;
+          # tests/test_ci_engine_reads_committed_lock.py checks that this engine
+          # reads the committed v3 lock and refuses an override or a literal
+          # Reprobuild revision.
+          repro-package: ${{ steps.linux_runtime.outputs.package }}
           gh-token: ${{ steps.ci_token_setup.outputs.token }}
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -228,18 +228,43 @@ jobs:
           repro-publish-key: ${{ secrets.REPRO_PUBLISH_KEY }}
           repro-publish-cert: ${{ secrets.REPRO_PUBLISH_CERT }}
 
+      - name: Assert the pinned engine
+        # setup-dev-env reports the engine it installed. It is the pin, not an
+        # override; on Linux it is the package bound above, and a source build
+        # is a clean checkout of that commit. Windows may install the pin
+        # prerelease, which has no checkout.
+        shell: bash
+        env:
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
+          REPRO_ORIGIN: ${{ steps.dev-env.outputs.repro-origin }}
+          REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
+          BOUND_REV: ${{ steps.linux_runtime.outputs.rev }}
+        run: |
+          set -euo pipefail
+          echo "repro ${REPRO_COMMIT} (origin ${REPRO_ORIGIN}, ${REPRO_INSTALL_SOURCE})"
+          [[ "${REPRO_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
+          test "${REPRO_ORIGIN}" = pin
+          if [ "${RUNNER_OS}" = Linux ]; then
+            test "${REPRO_INSTALL_SOURCE}" = package
+            test "${REPRO_COMMIT}" = "${BOUND_REV}"
+          elif [ "${REPRO_INSTALL_SOURCE}" = source ] && [ "${RUNNER_OS}" != Windows ]; then
+            test "$(git -C .reprobuild-src rev-parse HEAD)" = "${REPRO_COMMIT}"
+            test -z "$(git -C .reprobuild-src status --porcelain)"
+          fi
+
       - name: Verify CI engine reads the committed lock
         if: matrix.os == 'linux'
         shell: bash
         env:
           RECEIPT: ${{ steps.linux_runtime.outputs.receipt_path }}
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
         run: |
           set -euo pipefail
           # The engine comes from the exact Nix package bound above, so read the
           # realised source tree of that revision recorded in the receipt.
           py="$(cat "$RECEIPT/python-output.txt")/bin/python3"
           source_root="$("$py" -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$RECEIPT/source.json")"
-          dev-exec "$py" tests/test_ci_engine_reads_committed_lock.py --reprobuild "$source_root"
+          dev-exec "$py" tests/test_ci_engine_reads_committed_lock.py --reprobuild "$source_root" --revision "${REPRO_COMMIT}"
 
       - name: Report exact Repro environment
         if: runner.os != 'Windows'
@@ -248,6 +273,10 @@ jobs:
           git rev-parse HEAD
           command -v repro
           repro --version
+          # The Linux legs must run the receipted package, not another engine.
+          if [ "$RUNNER_OS" = Linux ]; then
+            test "$(command -v repro)" = "$REPROBUILD_REPRO"
+          fi
 
       - name: Report exact Windows Repro environment
         if: runner.os == 'Windows'
@@ -284,53 +313,57 @@ jobs:
           & ./ci/admit-native-windows-just-tool.ps1 | Tee-Object -FilePath native-windows-just-tool.json
           exit $LASTEXITCODE
 
+      - name: Admit pinned PortableGit Bash, cat and sleep on Windows ARM64
+        # The Bash stdio fixtures declare `bash`, `cat` and `sleep`, and path
+        # mode takes them from PATH. The x64 leg admits the runner image's
+        # PortableGit against a pinned archive above; this leg trusts nothing
+        # the image installs. It fetches the PortableGit archive reprobuild's
+        # stdlib git package pins for aarch64-windows, verifies its SHA-256
+        # before running it, and puts its `usr\bin` first on PATH for the
+        # steps after this one (so before `repro build` and `repro test`).
+        if: runner.os == 'Windows' && matrix.arch == 'arm64'
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          & ./ci/admit-pinned-portable-git-usr-bin.ps1 | Tee-Object -FilePath windows-portable-git-usr-bin.json
+          exit $LASTEXITCODE
+
       - name: Refresh authentication before repro build
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@bcd29c631ff01fbd0e577c5f96e5f9d5211fed26
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 
       - name: repro build
-        # Builds the conventional `build` collection declared in
-        # `repro.nim`. Verifies the primary shipping artefact (the
-        # recorder binary or extension) materialises through the
-        # reprobuild engine identically to `just build`.
-        run: dev-exec repro build ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || '' }}
+        # A bare `repro build`: the native test binaries and the JS
+        # modules declared in `repro.nim`. `just build` is this same
+        # command, so no separate `just build` step runs here.
+        #
+        # Windows x64 realizes the declared `nim` and `gcc` from the archives
+        # their stdlib packages declare for x86_64-windows (the same Nim 2.2.10
+        # and WinLibs GCC 16.1.0 archives the engine compiles recipes with).
+        # This leg installs the fleet pin's prerelease, which builds nothing
+        # and so puts no Nim or GCC on PATH, and path mode never falls back.
+        # The override is on this leg's commands, not in
+        # repro-tool-provisioning.toml: a `x86_64-windows` table is selected
+        # by the engine's CPU, and the windows-arm64 leg runs the x64 engine
+        # under emulation, so it would apply there too. Keep `repro test`
+        # below in step.
+        run: dev-exec repro build ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || (runner.os == 'Windows' && matrix.arch == 'x64') && '--tool-provisioning-for=nim=tarball --tool-provisioning-for=gcc=tarball' || '' }}
 
       - name: Refresh authentication before repro test
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@bcd29c631ff01fbd0e577c5f96e5f9d5211fed26
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 
       - name: repro test
-        # Materialises the `test` collection.
-        run: dev-exec repro test ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || '' }}
-
-      - name: Refresh authentication before just build (cross-check)
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@bcd29c631ff01fbd0e577c5f96e5f9d5211fed26
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
-      - name: just build (cross-check)
-        # Re-runs the legacy `just build` path inside the same env so
-        # we catch silent divergences between `repro build` outputs
-        # and what the dev shell + Justfile produce today.
-        run: dev-exec just build
-
-      - name: Refresh authentication before just test (cross-check)
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@bcd29c631ff01fbd0e577c5f96e5f9d5211fed26
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
-      - name: just test (cross-check)
-        run: dev-exec just test
+        # Materialises the `test` collection (native and JS legs). `just
+        # test` is this same command. The Windows x64 flags are the ones
+        # `repro build` above takes, for the same reason.
+        run: dev-exec repro test ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || (runner.os == 'Windows' && matrix.arch == 'x64') && '--tool-provisioning-for=nim=tarball --tool-provisioning-for=gcc=tarball' || '' }}
 
       - name: Observe native Darwin cleanup after original failure
         if: ${{ failure() && runner.os == 'macOS' }}
@@ -391,6 +424,7 @@ jobs:
             repro-admission-diagnostic.log
             windows-fixture-tools-diagnostic.json
             native-windows-just-tool.json
+            windows-portable-git-usr-bin.json
             windows-nim-runtime-diagnostic.json
           include-hidden-files: true
           retention-days: 7

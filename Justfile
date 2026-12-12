@@ -13,7 +13,15 @@ paths := "--path:src"
 inject-refc := "--mm:refc --threads:on -o:tests/test_inject_prompt_refc --nimcache:.nimcache/tests/test_inject_prompt_refc_d"
 inject-orc := "--mm:orc --threads:on -o:tests/test_inject_prompt_orc --nimcache:.nimcache/tests/test_inject_prompt_orc_d"
 
-build: build-native build-js
+# `build` and `test` go through the Reprobuild graph (`repro.nim`), which
+# carries every leg the direct recipes below run: each native test binary
+# (both memory managers of `test_inject_prompt`), the browser-target `nim js`
+# compiles, and the Node runs judged by `tools/nim-js-test-gate.cjs`.
+# A bare `repro build` builds the test binaries and JS modules; `repro test`
+# also runs them. The direct recipes stay for running one back-end by hand.
+build:
+    repro build
+
 
 build-native:
     nim c {{paths}} tests/test_acp.nim
@@ -27,7 +35,8 @@ build-js:
     nim js {{paths}} tests/test_acp.nim
     nim js {{paths}} tests/test_session_load.nim
 
-test: test-native test-js
+test:
+    repro test
 
 test-native:
     nim c -r {{paths}} tests/test_acp.nim
