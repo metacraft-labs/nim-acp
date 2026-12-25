@@ -14,6 +14,11 @@ on:
   pull_request:
     branches: [main, dev, stable]
 
+# The job mints no GitHub App token, and the workflow's own token can only
+# read.
+permissions:
+  contents: read
+
 # Cancel superseded PR runs only: a new push to a PR makes its previous run
 # moot, and stale runs otherwise hold scarce self-hosted runners. Every other
 # event (mainline push, merge_group, tag, dispatch, schedule) gets a group
@@ -22,8 +27,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Forks: every job carries a same-repository guard, so by default a pull request
+# from a fork runs no job here and does not reach our self-hosted runners. Push
+# runs pass the guard's first clause. Actions are pinned by full commit sha.
 jobs:
   reprobuild:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
       fail-fast: false
@@ -48,17 +57,9 @@ jobs:
             runner: [self-hosted, windows, arm64]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # devops-modules dev, 2026-12-11
         if: runner.os != 'Windows'
         with:
           # The pinned reprobuild package below is published to the private
@@ -73,8 +74,6 @@ jobs:
         id: linux_runtime
         if: matrix.os == 'linux'
         shell: bash
-        env:
-          NIX_CONFIG: access-tokens = github.com=${{ steps.ci_token.outputs.token }}
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -82,11 +81,11 @@ jobs:
           test "$own_sha" = "$GITHUB_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=no)"
           own_root="$(git rev-parse --show-toplevel)"
-          # The engine is the fleet pin, the revision setup-dev-env@dev installs
-          # by default (its pins/reprobuild.json). This step runs before
-          # setup-dev-env, so it reads the pin from the same ref; setup-dev-env
-          # admits the package below only if it is that pin's.
-          repro_rev="$(nix eval --raw github:metacraft-labs/metacraft-github-actions/dev#pins.reprobuild.rev)"
+          # The engine is the pin the setup-dev-env revision below installs by
+          # default (pins/reprobuild.json at that same full sha). This step runs
+          # before setup-dev-env, so it reads the pin from that revision;
+          # setup-dev-env admits the package below only if it is that pin's.
+          repro_rev="$(nix eval --raw github:metacraft-labs/metacraft-github-actions/1a8ad2bd4f158dc9ca897b97773ea708545555a3#pins.reprobuild.rev)"
           [[ "$repro_rev" =~ ^[0-9a-f]{40}$ ]]
           printf 'rev=%s\n' "$repro_rev" >> "$GITHUB_OUTPUT"
           receipt="$(mktemp -d "$RUNNER_TEMP/acp-repro-runtime-receipt.XXXXXXXXXX")"
@@ -111,10 +110,8 @@ jobs:
           test -x "$package/libexec/reprobuild-nix-daemon"
           # This lane takes the engine from a Nix package, not from
           # setup-reprobuild's source bootstrap, so nothing else exports an
-          # interpreter. refresh-build-auth runs outside any dev shell, where
-          # the runner image has no `python3`; it reads
-          # REPROBUILD_BOOTSTRAP_PYTHON first
-          # (metacraft-github-actions refresh-build-auth/refresh.sh).
+          # interpreter. Later steps that run outside any dev shell, where
+          # the runner image has no `python3`, read REPROBUILD_BOOTSTRAP_PYTHON.
           {
             printf 'REPROBUILD_REPRO=%s/bin/repro\n' "$package"
             printf 'REPROBUILD_NIX_DAEMON_BIN=%s/libexec/reprobuild-nix-daemon\n' "$package"
@@ -169,7 +166,7 @@ jobs:
 
       - name: Retain Linux runtime source and package identities
         if: always() && matrix.os == 'linux' && steps.linux_runtime.outputs.receipt_path != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: acp-repro-runtime-${{ matrix.arch }}
           path: ${{ steps.linux_runtime.outputs.receipt_path }}
@@ -184,35 +181,18 @@ jobs:
       # Windows pin prerelease); the pin is a commit, so no leg installs a
       # release.
 
-      # Mint a second installation token immediately before setup-dev-env.
-      # On the Linux lane the Nix build of the reprobuild package above is not
-      # in a binary cache and takes 28-38 minutes, so setup-dev-env can start
-      # more than an hour after the first mint (job 131177548993: its source
-      # clone failed with "could not read Username" on a 61-minute-old token).
-      # The `app-id`/`app-private-key` broker rotates only the Nix credential;
-      # setup-dev-env's Git CLI credential stays `gh-token` and cannot be
-      # rotated while it runs.
-      # The first token (ci_token) stays for the steps before this one.
-      - name: Mint a fresh installation token for setup-dev-env
-        id: ci_token_setup
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup dev env (reprobuild flavor)
         # setup-dev-env clones the siblings listed in .github/sibling-repos
         # (codetracer-trace-format, codetracer-trace-format-nim) at the
         # workspace-lock-pinned revisions before materialising the env.
         id: dev-env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
         env:
           WINDOWS_DIY_ARCH_OVERRIDE: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
         with:
           env-flavor: reprobuild
-          # The Reprobuild engine is the fleet pin, the action's default:
-          # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
+          # The Reprobuild engine is the action's default: `pins/reprobuild.json`
+          # in metacraft-labs/metacraft-github-actions at the pinned revision,
           # built against the bootstrap libraries that pinned revision locks
           # (Windows ARM64 as x64 under emulation). The Linux runtime step above
           # binds the Nix package of the same revision;
@@ -220,9 +200,6 @@ jobs:
           # reads the committed v3 lock and refuses an override or a literal
           # Reprobuild revision.
           repro-package: ${{ steps.linux_runtime.outputs.package }}
-          gh-token: ${{ steps.ci_token_setup.outputs.token }}
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           # Publish repro build outputs to the fleet binary cache (per-repo
           # secrets; org-wide secrets aren't readable in private repos).
           repro-publish-key: ${{ secrets.REPRO_PUBLISH_KEY }}
@@ -299,7 +276,7 @@ jobs:
 
       - name: Retain declared Windows fixture tool admission
         if: always() && runner.os == 'Windows' && matrix.arch == 'x64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-windows-x64-fixture-tools
           path: nim-acp/native-windows-fixture-tools.json
@@ -328,13 +305,6 @@ jobs:
           & ./ci/admit-pinned-portable-git-usr-bin.ps1 | Tee-Object -FilePath windows-portable-git-usr-bin.json
           exit $LASTEXITCODE
 
-      - name: Refresh authentication before repro build
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: repro build
         # A bare `repro build`: the native test binaries and the JS
         # modules declared in `repro.nim`. `just build` is this same
@@ -351,13 +321,6 @@ jobs:
         # under emulation, so it would apply there too. Keep `repro test`
         # below in step.
         run: dev-exec repro build ${{ runner.os == 'Linux' && '--tool-provisioning=nix' || (runner.os == 'Windows' && matrix.arch == 'x64') && '--tool-provisioning-for=nim=tarball --tool-provisioning-for=gcc=tarball' || '' }}
-
-      - name: Refresh authentication before repro test
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: repro test
         # Materialises the `test` collection (native and JS legs). `just
@@ -414,7 +377,7 @@ jobs:
       # artifacts are the only way to find out why any of it actually fails.
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reprobuild-logs-${{ matrix.os }}-${{ matrix.arch }}
           path: |

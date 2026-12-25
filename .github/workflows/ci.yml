@@ -16,8 +16,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# The workflow's own token can only read: setup-nix hands it to Nix for
+# fetching public GitHub inputs, and no step writes through it.
+permissions:
+  contents: read
+
+# Forks: every job carries a same-repository guard, so by default a pull request
+# from a fork runs no job here and does not reach our self-hosted runners. Push
+# runs pass the guard's first clause. Actions are pinned by full commit sha.
 jobs:
   test:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     defaults:
       run:
         working-directory: nim-acp
@@ -32,10 +41,10 @@ jobs:
           ]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: nim-acp
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # devops-modules dev, 2026-12-11
         with:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
@@ -79,7 +88,7 @@ jobs:
             await capture({core,phase:'after',temporary:process.env.RUNNER_TEMP,receipt:process.env.ACP_KERNEL_RECEIPT,directoryIdentity:process.env.ACP_KERNEL_DIRECTORY_IDENTITY,beforeSHA:process.env.ACP_KERNEL_BEFORE_SHA256,priorJobStatus:process.env.ACP_PRIOR_JOB_STATUS});
       - name: Retain bounded public Linux kernel observations
         if: always() && runner.os == 'Linux' && steps.linux_resources_before.outputs.receipt_path != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: acp-linux-kernel-${{ github.job }}-${{ runner.arch }}
           path: |
@@ -88,13 +97,14 @@ jobs:
           if-no-files-found: warn
       - name: Retain native process group control evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-group-controls-${{ join(matrix.runner, '-') }}
           path: nim-acp/native-group-controls.log
           if-no-files-found: warn
 
   lint:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     defaults:
       run:
         working-directory: nim-acp
@@ -109,10 +119,10 @@ jobs:
           ]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: nim-acp
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # devops-modules dev, 2026-12-11
         with:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
@@ -149,19 +159,20 @@ jobs:
             await capture({core,phase:'after',temporary:process.env.RUNNER_TEMP,receipt:process.env.ACP_KERNEL_RECEIPT,directoryIdentity:process.env.ACP_KERNEL_DIRECTORY_IDENTITY,beforeSHA:process.env.ACP_KERNEL_BEFORE_SHA256,priorJobStatus:process.env.ACP_PRIOR_JOB_STATUS});
       - name: Retain bounded public Linux kernel observations
         if: always() && runner.os == 'Linux' && steps.linux_resources_before.outputs.receipt_path != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: acp-linux-kernel-${{ github.job }}-${{ runner.arch }}
           path: |
             ${{ steps.linux_resources_before.outputs.receipt_path }}/before.json
             ${{ steps.linux_resources_before.outputs.receipt_path }}/after.json
           if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: lint-log-${{ join(matrix.runner, '-') }}
           path: nim-acp/lint.log
   nix-build:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     defaults:
       run:
         working-directory: nim-acp
@@ -176,7 +187,7 @@ jobs:
           ]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: nim-acp
       # install-nix-action fails SILENTLY on the self-hosted eph-* classes: a Nix
@@ -184,7 +195,7 @@ jobs:
       # extra_nix_config, and the next step dies on "experimental Nix feature
       # 'nix-command' is disabled". setup-nix writes nix.conf unconditionally
       # and then VERIFIES the features are live.
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # devops-modules dev, 2026-12-11
         with:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
@@ -221,14 +232,14 @@ jobs:
             await capture({core,phase:'after',temporary:process.env.RUNNER_TEMP,receipt:process.env.ACP_KERNEL_RECEIPT,directoryIdentity:process.env.ACP_KERNEL_DIRECTORY_IDENTITY,beforeSHA:process.env.ACP_KERNEL_BEFORE_SHA256,priorJobStatus:process.env.ACP_PRIOR_JOB_STATUS});
       - name: Retain bounded public Linux kernel observations
         if: always() && runner.os == 'Linux' && steps.linux_resources_before.outputs.receipt_path != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: acp-linux-kernel-${{ github.job }}-${{ runner.arch }}
           path: |
             ${{ steps.linux_resources_before.outputs.receipt_path }}/before.json
             ${{ steps.linux_resources_before.outputs.receipt_path }}/after.json
           if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: nix-build-log-${{ join(matrix.runner, '-') }}
