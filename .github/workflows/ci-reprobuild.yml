@@ -85,7 +85,7 @@ jobs:
           # default (pins/reprobuild.json at that same full sha). This step runs
           # before setup-dev-env, so it reads the pin from that revision;
           # setup-dev-env admits the package below only if it is that pin's.
-          repro_rev="$(nix eval --raw github:metacraft-labs/metacraft-github-actions/1a8ad2bd4f158dc9ca897b97773ea708545555a3#pins.reprobuild.rev)"
+          repro_rev="$(nix eval --raw github:metacraft-labs/metacraft-github-actions/34504b1dd1d8f5d67dee2c3c24026960e754d591#pins.reprobuild.rev)"
           [[ "$repro_rev" =~ ^[0-9a-f]{40}$ ]]
           printf 'rev=%s\n' "$repro_rev" >> "$GITHUB_OUTPUT"
           receipt="$(mktemp -d "$RUNNER_TEMP/acp-repro-runtime-receipt.XXXXXXXXXX")"
@@ -186,7 +186,7 @@ jobs:
         # (codetracer-trace-format, codetracer-trace-format-nim) at the
         # workspace-lock-pinned revisions before materialising the env.
         id: dev-env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
         env:
           WINDOWS_DIY_ARCH_OVERRIDE: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
         with:
