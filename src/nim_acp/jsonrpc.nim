@@ -52,7 +52,12 @@ proc decodeResponse*(text: string): JsonRpcResponse =
     result.id = idNode.idText
   if node.hasKey("error"):
     result.errorCode = node["error"]{"code"}.wireInt32(-32000)
+    # `getStr` substitutes the default only when the message is missing
+    # or not a string. An explicit `""` is a present string, so it would
+    # stay empty and `raiseIfError` would treat the answer as success.
     result.errorMessage = node["error"]{"message"}.getStr("ACP error")
+    if result.errorMessage.len == 0:
+      result.errorMessage = "ACP error"
     result.errorData = node["error"]{"data"}
   else:
     result.result = node{"result"}
