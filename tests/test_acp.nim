@@ -248,6 +248,57 @@ suite "nim-acp JSON-RPC framing":
     expect AcpError:
       odd.raiseIfError()
 
+  test "an error response with an empty message still raises":
+    # `getStr("ACP error")` fills a missing message, but `"message": ""`
+    # is present and stays empty. `raiseIfError` keys off that length, so
+    # an empty text used to count as success.
+    let empty = decodeResponse(
+      """{"id":"1","error":{"code":-32000,"message":""}}""")
+    check empty.errorCode == -32000
+    check empty.errorMessage == "ACP error"
+    check empty.errorData == nil
+    var raised = false
+    var raisedMsg = ""
+    try:
+      empty.raiseIfError()
+    except AcpError as e:
+      raised = true
+      raisedMsg = e.msg
+    check raised
+    check raisedMsg.len > 0
+    check raisedMsg == "ACP error"
+
+    let withData = decodeResponse(
+      """{"id":"1","error":{"code":-32602,"message":"","data":{"x":1}}}""")
+    check withData.errorCode == -32602
+    check withData.errorMessage == "ACP error"
+    check withData.errorData == %*{"x": 1}
+    raised = false
+    raisedMsg = ""
+    try:
+      withData.raiseIfError()
+    except AcpError as e:
+      raised = true
+      raisedMsg = e.msg
+    check raised
+    check raisedMsg.len > 0
+    check raisedMsg == "ACP error"
+
+    var client = newAcpClient(proc(request: string): string =
+      """{"id":"1","error":{"code":-32000,"message":""}}""")
+    var startRaised = false
+    var startMsg = ""
+    var sessionId = "not-called"
+    try:
+      sessionId = client.startSession(NewSessionRequest(cwd: "/w")).sessionId
+    except AcpError as e:
+      startRaised = true
+      startMsg = e.msg
+    check startRaised
+    check startMsg.len > 0
+    check startMsg == "ACP error"
+    check sessionId == "not-called"
+
   test "every client request raises the agent's error response":
     let sent = new seq[JsonNode]
     var client = scriptedClient(sent, proc(rpcMethod: string): JsonNode =
