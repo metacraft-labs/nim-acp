@@ -200,10 +200,6 @@ jobs:
           # reads the committed v3 lock and refuses an override or a literal
           # Reprobuild revision.
           repro-package: ${{ steps.linux_runtime.outputs.package }}
-          # Publish repro build outputs to the fleet binary cache (per-repo
-          # secrets; org-wide secrets aren't readable in private repos).
-          repro-publish-key: ${{ secrets.REPRO_PUBLISH_KEY }}
-          repro-publish-cert: ${{ secrets.REPRO_PUBLISH_CERT }}
 
       - name: Assert the pinned engine
         # setup-dev-env reports the engine it installed. It is the pin, not an
